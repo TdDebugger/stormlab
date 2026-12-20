@@ -1,0 +1,18 @@
+{
+    "scenarioName": "Default Outage (50 req/s, 90% 503)",
+    "seed": 2026,
+    "durationMs": 8000,
+    "arrivalIntervalMs": 20,
+    "maxConcurrency": 4,
+    "serviceMs": 50,
+    "faultServiceMs": 30,
+    "faultRetryAfterMs": 0,
+    "maxQueue": 12,
+    "faultStartMs": 1000,
+    "faultEndMs": 2500,
+    "faultErrorRate": 0.9,
+    "maxRetries": 5,
+    "baseMs": 80,
+    "capMs": 1600,
+    "bucketMs": 250
+}

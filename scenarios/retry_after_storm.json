@@ -1,0 +1,18 @@
+{
+    "scenarioName": "Retry-After Storm (66 req/s, 450ms hint)",
+    "seed": 2026,
+    "durationMs": 8000,
+    "arrivalIntervalMs": 15,
+    "maxConcurrency": 4,
+    "serviceMs": 50,
+    "faultServiceMs": 25,
+    "faultRetryAfterMs": 450,
+    "maxQueue": 10,
+    "faultStartMs": 1000,
+    "faultEndMs": 2800,
+    "faultErrorRate": 0.95,
+    "maxRetries": 5,
+    "baseMs": 60,
+    "capMs": 1400,
+    "bucketMs": 250
+}
