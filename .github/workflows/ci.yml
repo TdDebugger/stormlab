@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --check strategies.mjs sim.mjs bench.mjs export_viewer.mjs
+      - run: node --test sim.test.mjs sim.v02.test.mjs
+      - run: node bench.mjs --config scenarios/retry_after_storm.json
