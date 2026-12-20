@@ -1,37 +1,38 @@
-# StormLab (v0.1)
+# StormLab (v0.2)
 
-Deterministic discrete-event retry-storm simulator written in zero-dependency Node.js (ESM).
+![CI](https://github.com/TdTheRealOne/stormlab/actions/workflows/ci.yml/badge.svg)
 
-Models a capacity-limited upstream service with a bounded request queue and an injected fault window so you can measure—rather than guess—how retry amplification, backoff jitter, and circuit breaking behave under pressure.
+Deterministic discrete-event retry-storm simulator and interactive Canvas timeline viewer written in zero-dependency Node.js (ESM).
 
----
-
-## Why This Exists
-
-Retries protect against rare blips, but during an outage they multiply load across the failing service. Exponential backoff without jitter still clusters retry waves on the same schedule; adding jitter spreads spikes out, and pairing retries with a circuit breaker sheds load locally before queues saturate.
+Models a capacity-limited upstream service with a bounded request queue, fault windows, `Retry-After` hints, client-side retry budgets, and a generation-guarded circuit breaker so you can measure retry amplification and recovery trade-offs reproducibly.
 
 ---
 
-## Architecture (`sim.mjs`)
+## Modules
 
-* **Deterministic PRNG (`createRng`)** — Seeded generator so every strategy sees the exact same request arrivals and fault rolls.
-* **Min-heap event loop** — Simulates `ARRIVE`, `RETRY`, and `FINISH` events in exact timestamp order with configurable concurrency, bounded queue (`maxQueue`), and fault window (`faultStartMs`–`faultEndMs`).
-* **Strategies compared (`bench.mjs`)**
-  1. `Naive (0ms retry)` — Immediate retry storm
-  2. `Fixed (180ms)` — Constant retry delay
-  3. `Exp Backoff (no jitter)` — Capped exponential delay (`min(cap, base * 2^attempt)`)
-  4. `Exp + Full Jitter` — `random(0, min(cap, base * 2^attempt))`
-  5. `Full Jitter + Breaker` — Adds a generation-guarded `closed` → `open` → `half_open` circuit breaker so stale in-flight requests cannot corrupt recovery probes
+| File | Role |
+| :--- | :--- |
+| `strategies.mjs` | Backoff formulas (`naive`, `fixed`, `exp_no_jitter`, `equal_jitter`, `full_jitter`, `decorrelated_jitter`) + 8-strategy comparison lineup |
+| `sim.mjs` | Seeded PRNG, min-heap event loop, generation-guarded `CircuitBreaker`, token-bucket retry budgets, `Retry-After` support, `queueBuckets` / `breakerBuckets`, and composite `resilienceScore` (0–100) |
+| `bench.mjs` | CLI benchmark table & ASCII RPS timeline supporting `--config <file.json>` and `--json` |
+| `export_viewer.mjs` | Generates standalone `viewer.html` with interactive Canvas charts (RPS, queue depth, breaker state), strategy toggles, and hover readouts |
+| `scenarios/` | Reproducible JSON fault profiles (`default.json`, `retry_after_storm.json`) |
 
 ---
 
 ## Quickstart
 
-Requires Node.js (uses built-in `node:test` and `node:assert/strict` with zero external packages).
+Requires Node.js (uses built-in `node:test` and `node:assert/strict` with zero `npm install`).
 
 ```bash
-# Run the 5-strategy retry-storm benchmark and ASCII RPS timeline
+# Run default 8-strategy benchmark table + ASCII timeline
 node bench.mjs
 
-# Run the deterministic unit & invariant test suite (7 tests)
-node --test sim.test.mjs
+# Run a custom scenario profile (add --json for machine-readable output)
+node bench.mjs --config scenarios/retry_after_storm.json
+
+# Regenerate the standalone browser viewer (then open viewer.html)
+node export_viewer.mjs
+
+# Run both deterministic test suites (13 tests)
+node --test sim.test.mjs sim.v02.test.mjs
