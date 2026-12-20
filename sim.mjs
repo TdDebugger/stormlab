@@ -1,3 +1,5 @@
+import { computeRetryDelay } from "./strategies.mjs";
+
 export function createRng(seed = 42) {
   let state = seed >>> 0;
   return () => {
@@ -132,14 +134,6 @@ class CircuitBreaker {
   }
 }
 
-function computeRetryDelay(mode, retryIdx, baseMs, capMs, rng) {
-  if (mode === "naive") return 0;
-  if (mode === "fixed") return 180;
-  const exp = Math.min(capMs, baseMs * 2 ** retryIdx);
-  if (mode === "exp_no_jitter") return exp;
-  return rng() * exp; // full jitter
-}
-
 function percentile(values, p) {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -155,6 +149,7 @@ export function runScenario(strategy, config = {}) {
     maxConcurrency = 4, // 80 req/s healthy capacity at 50ms serviceMs
     serviceMs = 50,
     faultServiceMs = 30,
+    faultRetryAfterMs = 0,
     maxQueue = 12,
     faultStartMs = 1000,
     faultEndMs = 2500,
@@ -169,11 +164,17 @@ export function runScenario(strategy, config = {}) {
   const events = new MinHeap((a, b) => a.time - b.time || a.seq - b.seq);
   const bucketCount = Math.ceil(durationMs / bucketMs);
   const buckets = new Array(bucketCount).fill(0);
+  const queueBuckets = new Array(bucketCount).fill(0);
+  const breakerBuckets = new Array(bucketCount).fill(0);
   const queue = [];
 
   const breaker = strategy.useBreaker
     ? new CircuitBreaker({ failureThreshold: 5, recoveryMs: 500, successThreshold: 2 })
     : null;
+
+  const hasRetryBudget = typeof strategy.retryBudgetRatio === "number";
+  const maxBudgetTokens = strategy.retryBudgetBurst ?? 10;
+  let retryTokens = hasRetryBudget ? maxBudgetTokens : Infinity;
 
   let seq = 0;
   let active = 0;
@@ -181,12 +182,22 @@ export function runScenario(strategy, config = {}) {
   let upstreamCalls = 0;
   let overloadDrops = 0;
   let breakerFastFails = 0;
+  let budgetExhausted = 0;
   let successCount = 0;
   let failedCount = 0;
   let postFaultTotal = 0;
   let postFaultOk = 0;
   let lastOverloadAt = -1;
+  let lastBucket = -1;
+  let lastState = 0;
   const successLatencies = [];
+
+  const stateCode = () => {
+    if (!breaker) return 0;
+    if (breaker.state === "open") return 2;
+    if (breaker.state === "half_open") return 1;
+    return 0;
+  };
 
   const pushEvent = (time, type, payload) => {
     events.push({ time, seq: seq++, type, payload });
@@ -200,14 +211,35 @@ export function runScenario(strategy, config = {}) {
       id: totalRequests,
       startTime,
       attempts: 0,
+      lastDelay: 0,
       isPostFault: startTime >= faultEndMs,
     });
   }
 
-  const handleRequestFailure = (req, now) => {
+  const handleRequestFailure = (req, now, retryAfterMs = 0) => {
     if (req.attempts - 1 < maxRetries) {
+      if (hasRetryBudget) {
+        if (retryTokens < 1) {
+          budgetExhausted += 1;
+          failedCount += 1;
+          return;
+        }
+        retryTokens -= 1;
+      }
       const retryIdx = req.attempts - 1;
-      const delay = computeRetryDelay(strategy.mode, retryIdx, baseMs, capMs, rng);
+      const backoffDelay = computeRetryDelay(
+        strategy.mode,
+        retryIdx,
+        baseMs,
+        capMs,
+        rng,
+        req.lastDelay
+      );
+      const delay =
+        strategy.respectRetryAfter && retryAfterMs > 0
+          ? Math.max(backoffDelay, retryAfterMs)
+          : backoffDelay;
+      req.lastDelay = delay;
       pushEvent(now + delay, "RETRY", req);
     } else {
       failedCount += 1;
@@ -225,54 +257,61 @@ export function runScenario(strategy, config = {}) {
         req: job.req,
         ok: !isFaultErr,
         gen: job.gen,
+        retryAfterMs: isFaultErr ? faultRetryAfterMs : 0,
       });
+    }
+  };
+
+  const executeAttempt = (req, now, evBucket, gen) => {
+    req.attempts += 1;
+    upstreamCalls += 1;
+
+    if (evBucket >= 0 && evBucket < bucketCount) {
+      buckets[evBucket] += 1;
+    }
+
+    if (queue.length >= maxQueue) {
+      overloadDrops += 1;
+      lastOverloadAt = Math.max(lastOverloadAt, now);
+      if (breaker) breaker.recordFailure(now, gen);
+      handleRequestFailure(req, now, 0);
+    } else {
+      queue.push({ req, gen });
+      if (evBucket >= 0 && evBucket < bucketCount) {
+        queueBuckets[evBucket] = Math.max(queueBuckets[evBucket], queue.length);
+      }
+      dispatchQueue(now);
     }
   };
 
   while (events.size > 0) {
     const ev = events.pop();
     const now = ev.time;
+    const evBucket = Math.floor(now / bucketMs);
 
     if (ev.type === "ARRIVE" || ev.type === "RETRY") {
       const req = ev.payload;
-      if (ev.type === "ARRIVE" && req.isPostFault) {
-        postFaultTotal += 1;
+      if (ev.type === "ARRIVE") {
+        if (req.isPostFault) postFaultTotal += 1;
+        if (hasRetryBudget) {
+          retryTokens = Math.min(maxBudgetTokens, retryTokens + strategy.retryBudgetRatio);
+        }
       }
 
-      let gen = 0;
       if (breaker) {
         const permit = breaker.tryAcquire(now);
         if (!permit.allowed) {
           breakerFastFails += 1;
           failedCount += 1;
-          continue;
+        } else {
+          executeAttempt(req, now, evBucket, permit.gen);
         }
-        gen = permit.gen;
-      }
-
-      req.attempts += 1;
-      upstreamCalls += 1;
-
-      const bucketIdx = Math.floor(now / bucketMs);
-      if (bucketIdx >= 0 && bucketIdx < bucketCount) {
-        buckets[bucketIdx] += 1;
-      }
-
-      if (queue.length >= maxQueue) {
-        overloadDrops += 1;
-        lastOverloadAt = Math.max(lastOverloadAt, now);
-        if (breaker) breaker.recordFailure(now, gen);
-        handleRequestFailure(req, now);
       } else {
-        queue.push({ req, gen });
-        dispatchQueue(now);
+        executeAttempt(req, now, evBucket, 0);
       }
-      continue;
-    }
-
-    if (ev.type === "FINISH") {
+    } else if (ev.type === "FINISH") {
       active -= 1;
-      const { req, ok, gen } = ev.payload;
+      const { req, ok, gen, retryAfterMs } = ev.payload;
       if (breaker) {
         if (ok) breaker.recordSuccess(gen);
         else breaker.recordFailure(now, gen);
@@ -283,30 +322,62 @@ export function runScenario(strategy, config = {}) {
         if (req.isPostFault) postFaultOk += 1;
         successLatencies.push(now - req.startTime);
       } else {
-        handleRequestFailure(req, now);
+        handleRequestFailure(req, now, retryAfterMs);
       }
 
       dispatchQueue(now);
     }
+
+    if (evBucket >= 0 && evBucket < bucketCount) {
+      const cur = stateCode();
+      for (let i = lastBucket + 1; i < evBucket; i += 1) {
+        breakerBuckets[i] = Math.max(breakerBuckets[i], lastState);
+      }
+      breakerBuckets[evBucket] = Math.max(breakerBuckets[evBucket], lastState, cur);
+      lastState = cur;
+      lastBucket = Math.max(lastBucket, evBucket);
+    }
+  }
+
+  for (let i = lastBucket + 1; i < bucketCount; i += 1) {
+    breakerBuckets[i] = Math.max(breakerBuckets[i], lastState);
   }
 
   const peakBucketCalls = Math.max(...buckets, 0);
   const peakRps = peakBucketCalls * (1000 / bucketMs);
   const postFaultStormMs =
     lastOverloadAt >= faultEndMs ? Math.round(lastOverloadAt - faultEndMs) : 0;
+  const amplification = upstreamCalls / totalRequests;
+  const successRate = (successCount / totalRequests) * 100;
+  const postFaultSuccessRate = postFaultTotal > 0 ? (postFaultOk / postFaultTotal) * 100 : 100;
+
+  const okScore = 0.45 * successRate;
+  const postScore = 0.25 * postFaultSuccessRate;
+  const ampScore = Math.max(0, 15 - Math.max(0, (amplification - 1) * 10));
+  const dropRatePct = (overloadDrops / Math.max(1, upstreamCalls)) * 100;
+  const dropScore = Math.max(0, 15 - dropRatePct * 0.5);
+  const resilienceScore = Number(
+    Math.min(100, Math.max(0, okScore + postScore + ampScore + dropScore)).toFixed(1)
+  );
 
   return {
     name: strategy.name,
     totalRequests,
     upstreamCalls,
-    amplification: upstreamCalls / totalRequests,
+    amplification,
     overloadDrops,
     breakerFastFails,
-    successRate: (successCount / totalRequests) * 100,
-    postFaultSuccessRate: postFaultTotal > 0 ? (postFaultOk / postFaultTotal) * 100 : 100,
+    budgetExhausted,
+    successCount,
+    failedCount,
+    successRate,
+    postFaultSuccessRate,
     p95LatencyMs: percentile(successLatencies, 95),
     peakRps,
     postFaultStormMs,
+    resilienceScore,
     buckets,
+    queueBuckets,
+    breakerBuckets,
   };
 }
